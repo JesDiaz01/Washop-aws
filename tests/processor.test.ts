@@ -1,10 +1,10 @@
 import { ConditionalCheckFailedException, TransactionCanceledException } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { washEventSchema } from '../src/domain/events';
 import { handler } from '../src/handlers/processor';
-import { envelopeFor, heartbeatPayload, washCompletedPayload } from './fixtures';
+import { envelopeFor, heartbeatPayload, storedPlateReadPayload, TEST_VEHICLE_ID, washCompletedPayload } from './fixtures';
 import { lambdaContext, sqsEvent } from './helpers';
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
@@ -12,6 +12,109 @@ const ddbMock = mockClient(DynamoDBDocumentClient);
 const messageFor = (payload: object, messageId = 'msg-1') => ({
   messageId,
   body: JSON.stringify(envelopeFor(washEventSchema.parse(payload))),
+});
+
+describe('processor: license plate reads (ALPR)', () => {
+  const transactItems = (call = 0) => ddbMock.commandCalls(TransactWriteCommand)[call]!.args[0].input.TransactItems!;
+  const history = (visits: number, lastSeenAt: string, lastLocationId = 'miami-01') => ({
+    Item: { vehicleId: TEST_VEHICLE_ID, visits, lastSeenAt, lastLocationId },
+  });
+  const read = (data: Record<string, unknown> = {}) => messageFor(storedPlateReadPayload({}, data)); // 18:30:00Z
+
+  beforeEach(() => {
+    ddbMock.reset();
+    ddbMock.on(TransactWriteCommand).resolves({});
+  });
+
+  it("records a vehicle's first visit and creates its history in the same transaction", async () => {
+    ddbMock.on(GetCommand).resolves({});
+
+    const result = await handler(sqsEvent([read()]), lambdaContext);
+
+    expect(result.batchItemFailures).toEqual([]);
+    const [put, summary, hourly, vehicle] = transactItems();
+    expect(put!.Put!.Item).toMatchObject({ visit: 'NEW_VEHICLE', data: { vehicleId: TEST_VEHICLE_ID, plateMasked: '****234' } });
+    expect(summary!.Update!.ExpressionAttributeNames).toEqual({ '#c0': 'vehicleVisits', '#lastUpdated': 'lastUpdated' });
+    expect(hourly!.Update!.TableName).toBe('test-hourly-stats');
+    expect(vehicle!.Update).toMatchObject({
+      TableName: 'test-vehicles',
+      Key: { vehicleId: TEST_VEHICLE_ID },
+      ConditionExpression: 'attribute_not_exists(vehicleId)',
+      ExpressionAttributeValues: { ':visits': 1, ':lastSeenAt': '2026-09-14T18:30:00.000Z', ':lastLocationId': 'miami-01' },
+    });
+  });
+
+  it('counts a returning vehicle, guarding the update with the history it read', async () => {
+    ddbMock.on(GetCommand).resolves(history(3, '2026-09-12T15:00:00.000Z', 'tampa-02'));
+
+    await handler(sqsEvent([read()]), lambdaContext);
+
+    const [put, summary, , vehicle] = transactItems();
+    expect(put!.Put!.Item).toMatchObject({ visit: 'RETURNING' });
+    expect(summary!.Update!.ExpressionAttributeNames).toMatchObject({ '#c0': 'vehicleVisits', '#c1': 'returningVisits' });
+    expect(vehicle!.Update).toMatchObject({
+      ConditionExpression: 'visits = :previousVisits AND lastSeenAt = :previousLastSeenAt',
+      ExpressionAttributeValues: { ':visits': 4, ':previousVisits': 3, ':lastLocationId': 'miami-01' },
+    });
+  });
+
+  it('counts a second camera read of the same visit nowhere, and writes no hour bucket', async () => {
+    ddbMock.on(GetCommand).resolves(history(1, '2026-09-14T18:27:00.000Z'));
+
+    await handler(sqsEvent([read()]), lambdaContext);
+
+    const items = transactItems();
+    expect(items).toHaveLength(3); // event, summary timestamp, vehicle history
+    expect(items[0]!.Put!.Item).toMatchObject({ visit: 'SAME_VISIT' });
+    expect(items[1]!.Update!.UpdateExpression).toBe('SET #lastUpdated = :now');
+    expect(items[2]!.Update!.ExpressionAttributeValues).toMatchObject({ ':visits': 1 });
+  });
+
+  it('reads the history again and re-classifies when another read of the vehicle commits first', async () => {
+    // Both reads saw no history; the other one created it first, so this guard (the last item) fails.
+    ddbMock.on(GetCommand).resolvesOnce({}).resolves(history(1, '2026-09-14T18:29:00.000Z'));
+    ddbMock
+      .on(TransactWriteCommand)
+      .rejectsOnce(
+        new TransactionCanceledException({
+          message: 'Transaction cancelled',
+          $metadata: {},
+          CancellationReasons: [{ Code: 'None' }, { Code: 'None' }, { Code: 'None' }, { Code: 'ConditionalCheckFailed' }],
+        }),
+      )
+      .resolves({});
+
+    const result = await handler(sqsEvent([read()]), lambdaContext);
+
+    expect(result.batchItemFailures).toEqual([]);
+    expect(ddbMock.commandCalls(GetCommand)).toHaveLength(2);
+    expect(transactItems(1)[0]!.Put!.Item).toMatchObject({ visit: 'SAME_VISIT' }); // not a second "first visit"
+  });
+
+  it('treats a redelivered read as a duplicate even though the history moved on', async () => {
+    ddbMock.on(GetCommand).resolves(history(1, '2026-09-14T18:30:00.000Z'));
+    ddbMock.on(TransactWriteCommand).rejects(
+      new TransactionCanceledException({
+        message: 'Transaction cancelled',
+        $metadata: {},
+        CancellationReasons: [{ Code: 'ConditionalCheckFailed' }, { Code: 'None' }, { Code: 'None' }],
+      }),
+    );
+
+    const result = await handler(sqsEvent([read()]), lambdaContext);
+
+    expect(result.batchItemFailures).toEqual([]);
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(1);
+  });
+
+  it('counts an uncertain read as unreadable without touching any vehicle history', async () => {
+    await handler(sqsEvent([read({ vehicleId: undefined, confidence: 0.5 })]), lambdaContext);
+
+    expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
+    const items = transactItems();
+    expect(items).toHaveLength(3); // event, summary, hour bucket
+    expect(items[1]!.Update!.ExpressionAttributeNames).toMatchObject({ '#c0': 'unreadPlates' });
+  });
 });
 
 describe('processor handler (SQS consumer)', () => {

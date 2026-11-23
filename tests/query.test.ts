@@ -12,7 +12,7 @@ import {
 import { toEventItem } from '../src/aws/eventStore';
 import { washEventSchema } from '../src/domain/events';
 import { handler } from '../src/handlers/query';
-import { envelopeFor, washCompletedPayload } from './fixtures';
+import { envelopeFor, storedPlateReadPayload, washCompletedPayload } from './fixtures';
 import { httpEvent, lambdaContext, TEST_CLIENT_ID, TEST_SCOPES } from './helpers';
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
@@ -132,6 +132,9 @@ describe('query handler', () => {
           paymentsCompleted: 0,
           paymentVolume: 0,
           equipmentFaults: 0,
+          vehicleVisits: 0,
+          returningVisits: 0,
+          unreadPlates: 0,
         },
       ],
     });
@@ -232,6 +235,9 @@ describe('query handler: responses match the published contract (docs/openapi.js
     paymentsCompleted: 2,
     paymentVolumeCents: 4400,
     equipmentFaults: 1,
+    vehicleVisits: 5,
+    returningVisits: 2,
+    unreadPlates: 1,
   };
   const summaryItem = {
     locationId: 'miami-01',
@@ -265,6 +271,11 @@ describe('query handler: responses match the published contract (docs/openapi.js
 
     ddbMock.on(GetCommand).resolves({ Item: storedEvent() });
     processedEventSchema.parse(body(await get('GET /events/{eventId}', { eventId: 'evt-1001' })));
+
+    const plateRead = toEventItem(envelopeFor(washEventSchema.parse(storedPlateReadPayload())), new Date('2026-09-14T18:30:02Z'));
+    ddbMock.on(GetCommand).resolves({ Item: { ...plateRead, visit: 'RETURNING' } });
+    const plateEvent = processedEventSchema.parse(body(await get('GET /events/{eventId}', { eventId: 'lpr-3001' })));
+    expect(plateEvent).toMatchObject({ visit: 'RETURNING', data: { plateMasked: '****234' } });
 
     ddbMock.on(QueryCommand).resolves({ Items: [{ locationId: 'miami-01', hour: '2026-09-14T18', ...summaryCounters }] });
     const trend = trendSchema.parse(body(await get('GET /locations/{locationId}/trend', { locationId: 'miami-01' })));

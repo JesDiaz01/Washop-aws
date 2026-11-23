@@ -403,7 +403,7 @@ Resources:
             - { Name: useragent, Type: string }
             - Name: payload # the body exactly as the controller sent it
               Type: >-
-                struct<eventtype:string,timestamp:string,data:struct<washpackage:string,bayid:string,amount:double,durationseconds:int,paymentmethod:string,transactionid:string,equipmentid:string,faultcode:string,severity:string,message:string,controllerid:string,firmwareversion:string,uptimeseconds:bigint>>
+                struct<eventtype:string,timestamp:string,data:struct<washpackage:string,bayid:string,amount:double,durationseconds:int,paymentmethod:string,transactionid:string,equipmentid:string,faultcode:string,severity:string,message:string,controllerid:string,firmwareversion:string,uptimeseconds:bigint,cameraid:string,lane:string,region:string,confidence:double,platemasked:string,vehicleid:string>>
 
   AthenaResultsBucket:
     Type: AWS::S3::Bucket
@@ -599,6 +599,42 @@ Resources:
         Enabled: true
 
   # ---------------------------------------------------------------------------
+  # License plate reads (ALPR): plates are replaced at ingest by a keyed hash (src/domain/plates.ts)
+  # ---------------------------------------------------------------------------
+  # The HMAC key. Without it a stored vehicleId can't be linked back to a plate, or tested against
+  # guesses. Replacing it starts every vehicle's history over, so prod keeps it on stack deletion.
+  # Cost: $0.40/month per stack (Secrets Manager).
+  PlateHashKey:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: !Ref DataRetentionPolicy
+    UpdateReplacePolicy: !Ref DataRetentionPolicy
+    Properties:
+      Description: WashOps key for pseudonymizing license plates (HMAC-SHA256); changing it resets vehicle history
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+
+  # One item per vehicle (by keyed plate hash): visits, first/last seen, last site. Kept for a year
+  # after the last visit (TTL), then forgotten.
+  VehiclesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !Ref DataRetentionPolicy
+    UpdateReplacePolicy: !Ref DataRetentionPolicy
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: vehicleId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: vehicleId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  # ---------------------------------------------------------------------------
   # Lambda: ingest (POST /events)
   # ---------------------------------------------------------------------------
   IngestFunction:
@@ -622,6 +658,7 @@ Resources:
         Variables:
           RAW_EVENTS_BUCKET: !Ref RawEventsBucket
           EVENTS_QUEUE_URL: !Ref EventsQueue
+          PLATE_HASH_KEY_SECRET: !Ref PlateHashKey # read once per environment, on the first plate read
       Events:
         PostEvent:
           Type: HttpApi
@@ -669,6 +706,10 @@ Resources:
                 Effect: Allow
                 Action: sqs:SendMessage
                 Resource: !GetAtt EventsQueue.Arn
+              - Sid: ReadPlateHashKey # the only function that ever sees a plate
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref PlateHashKey
 
   # ---------------------------------------------------------------------------
   # Lambda: processor (SQS consumer)
@@ -695,6 +736,7 @@ Resources:
           EVENTS_TABLE: !Ref EventsTable
           SUMMARY_TABLE: !Ref LocationSummaryTable
           HOURLY_STATS_TABLE: !Ref HourlyStatsTable
+          VEHICLES_TABLE: !Ref VehiclesTable
       Events:
         EventsQueueTrigger:
           Type: SQS # creates an event source mapping: the Lambda service polls the queue for us
@@ -751,6 +793,10 @@ Resources:
                 Effect: Allow
                 Action: dynamodb:UpdateItem
                 Resource: !GetAtt HourlyStatsTable.Arn
+              - Sid: TrackVehicleVisits # read a vehicle's history, then update it guarded by what was read
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt VehiclesTable.Arn
 
   # ---------------------------------------------------------------------------
   # Lambda: query API (GET routes)
@@ -1679,6 +1725,8 @@ Outputs:
     Value: !Ref LocationSummaryTable
   HourlyStatsTableName:
     Value: !Ref HourlyStatsTable
+  VehiclesTableName:
+    Value: !Ref VehiclesTable
   IngestLogGroupName:
     Value: !Ref IngestLogGroup
   ProcessorLogGroupName:

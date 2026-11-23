@@ -1,4 +1,5 @@
 import type { WashEvent } from './events';
+import type { Visit } from './plates';
 
 /**
  * Counters on the LocationSummary item. Each event type increments some of them.
@@ -14,6 +15,10 @@ export interface CounterIncrements {
   paymentsCompleted?: number;
   paymentVolumeCents?: number;
   equipmentFaults?: number;
+  /** Plate reads (ALPR): distinct visits, the share by vehicles seen before, and reads too uncertain to use. */
+  vehicleVisits?: number;
+  returningVisits?: number;
+  unreadPlates?: number;
 }
 
 export function toCents(amount: number): number {
@@ -21,8 +26,14 @@ export function toCents(amount: number): number {
   return Math.round(amount * 100);
 }
 
-export function counterIncrementsFor(event: WashEvent): CounterIncrements {
+/** `visit`: for a plate read, how it relates to the vehicle's history (decided when it is written). */
+export function counterIncrementsFor(event: WashEvent, visit?: Visit): CounterIncrements {
   switch (event.eventType) {
+    case 'VEHICLE_DETECTED':
+      if (!event.data.vehicleId) return { unreadPlates: 1 };
+      if (visit === 'RETURNING') return { vehicleVisits: 1, returningVisits: 1 };
+      if (visit === 'NEW_VEHICLE') return { vehicleVisits: 1 };
+      return {}; // another read during the same visit
     case 'WASH_STARTED':
       return { washesStarted: 1 };
     case 'WASH_COMPLETED':

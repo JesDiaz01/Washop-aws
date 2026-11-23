@@ -14,6 +14,7 @@ export const EVENT_TYPES = [
   'PAYMENT_COMPLETED',
   'EQUIPMENT_FAULT',
   'CONTROLLER_HEARTBEAT',
+  'VEHICLE_DETECTED',
 ] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -106,6 +107,51 @@ export const controllerHeartbeatSchema = z.object({
   }),
 });
 
+// A plate read from the site's ALPR camera. The camera does the recognition.
+const plateReadData = {
+  cameraId: shortText,
+  lane: shortText.optional(),
+  region: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(/^[A-Z]{2}$/, 'region must be a 2-letter code, e.g. FL')
+    .optional()
+    .meta({ description: 'State or province that issued the plate' }),
+  confidence: z.number().min(0).max(1).meta({ description: "The camera's confidence in the read, 0 to 1" }),
+};
+
+/** As the camera sends it (POST /events). The plate goes no further than the ingest function. */
+export const vehicleDetectedInputSchema = z.object({
+  ...base,
+  eventType: z.literal('VEHICLE_DETECTED'),
+  data: z.object({
+    ...plateReadData,
+    plate: z
+      .string()
+      .min(1)
+      .max(16)
+      .meta({ description: 'The plate as read. Not stored: it is replaced by a keyed hash and a masked form' }),
+  }),
+});
+
+/** As stored, queued, and published: the plate replaced by its keyed hash and a masked form (see plates.ts). */
+export const vehicleDetectedSchema = z.object({
+  ...base,
+  eventType: z.literal('VEHICLE_DETECTED'),
+  data: z.object({
+    ...plateReadData,
+    plateMasked: z.string().max(16),
+    vehicleId: z.string().regex(/^veh_[A-Za-z0-9_-]{22}$/).optional(), // absent when the read was too uncertain
+  }),
+});
+
+const eventTypeError = {
+  error: (issue: { code?: string }) =>
+    issue.code === 'invalid_union' ? `eventType must be one of: ${EVENT_TYPES.join(', ')}` : undefined,
+};
+
+/** Events inside WashOps: queue, processor, archive, replay. */
 export const washEventSchema = z.discriminatedUnion(
   'eventType',
   [
@@ -114,16 +160,27 @@ export const washEventSchema = z.discriminatedUnion(
     paymentCompletedSchema,
     equipmentFaultSchema,
     controllerHeartbeatSchema,
+    vehicleDetectedSchema,
   ],
-  {
-    error: (issue) =>
-      issue.code === 'invalid_union'
-        ? `eventType must be one of: ${EVENT_TYPES.join(', ')}`
-        : undefined,
-  },
+  eventTypeError,
+);
+
+/** Events as sent to POST /events: the same, except that a plate read carries the plate itself. */
+export const apiEventSchema = z.discriminatedUnion(
+  'eventType',
+  [
+    washStartedSchema,
+    washCompletedSchema,
+    paymentCompletedSchema,
+    equipmentFaultSchema,
+    controllerHeartbeatSchema,
+    vehicleDetectedInputSchema,
+  ],
+  eventTypeError,
 );
 
 export type WashEvent = z.infer<typeof washEventSchema>;
+export type ApiEvent = z.infer<typeof apiEventSchema>;
 
 /**
  * What the ingestion Lambda puts on the SQS queue: the validated event plus

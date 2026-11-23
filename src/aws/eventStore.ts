@@ -5,12 +5,14 @@ import {
   QueryCommand,
   ScanCommand,
   TransactWriteCommand,
+  type TransactWriteCommandInput,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { clockSkewSeconds, isClockSuspect } from '../domain/clock';
 import type { Connectivity, ReportingSite, SiteHeartbeat } from '../domain/connectivity';
 import type { QueueEnvelope, WashEvent } from '../domain/events';
 import { hourOf, hourStart } from '../domain/hours';
+import { classifyVisit, VEHICLE_RETENTION_DAYS, type VehicleHistory, type Visit } from '../domain/plates';
 import { type CounterIncrements, counterIncrementsFor } from '../domain/summary';
 import { requireEnv } from '../shared/config';
 import { getDynamoClient } from './clients';
@@ -22,6 +24,7 @@ import { getDynamoClient } from './clients';
  *   GSI LocationActivityIndex  PK: locationId, SK: activityAt -> "recent activity for a location"
  * LocationSummaryTable  PK: locationId   -> pre-aggregated counters (materialized view)
  * HourlyStatsTable      PK: locationId, SK: hour (UTC, e.g. 2026-11-20T14) -> the same counters per hour, for trends
+ * VehiclesTable         PK: vehicleId (keyed hash of a plate) -> visit history across sites (ALPR)
  */
 
 export const LOCATION_ACTIVITY_INDEX = 'LocationActivityIndex';
@@ -59,18 +62,14 @@ export interface EventItem {
   data: WashEvent['data'];
   /** Present only when the controller's clock looks wrong: timestamp minus receivedAt. */
   clockSkewSeconds?: number;
+  /** Plate reads with a vehicleId: new vehicle, returning, or another read of the same visit. */
+  visit?: Visit;
   /** Epoch seconds. DynamoDB TTL deletes the item after this time at no cost. */
   expiresAt: number;
 }
 
-export interface LocationSummaryItem {
+export interface LocationSummaryItem extends CounterIncrements {
   locationId: string;
-  washesStarted?: number;
-  completedWashes?: number;
-  washRevenueCents?: number;
-  paymentsCompleted?: number;
-  paymentVolumeCents?: number;
-  equipmentFaults?: number;
   /** Server time the latest heartbeat was received, so liveness never depends on the controller's clock. */
   lastHeartbeat?: string;
   /** The controller's clock error at that heartbeat; positive means its clock is ahead. */
@@ -99,6 +98,7 @@ export function toPublicEvent(item: EventItem): PublicEvent {
 const eventsTable = () => requireEnv('EVENTS_TABLE');
 const summaryTable = () => requireEnv('SUMMARY_TABLE');
 const hourlyStatsTable = () => requireEnv('HOURLY_STATS_TABLE');
+const vehiclesTable = () => requireEnv('VEHICLES_TABLE');
 
 export function toEventItem(envelope: QueueEnvelope, now: Date): EventItem {
   const { event } = envelope;
@@ -128,67 +128,90 @@ export function toEventItem(envelope: QueueEnvelope, now: Date): EventItem {
  */
 export async function recordEvent(envelope: QueueEnvelope, now = new Date()): Promise<RecordOutcome> {
   const item = toEventItem(envelope, now);
+  const { event } = envelope;
 
-  if (envelope.event.eventType === 'CONTROLLER_HEARTBEAT') {
+  if (event.eventType === 'CONTROLLER_HEARTBEAT') {
     return recordHeartbeat(item, now);
   }
+  if (event.eventType === 'VEHICLE_DETECTED' && event.data.vehicleId) {
+    return recordVehicleVisit(item, event, event.data.vehicleId, now);
+  }
 
-  const increments = Object.entries(counterIncrementsFor(envelope.event));
+  const outcome = await commitEvent(item, counterIncrementsFor(event), now);
+  if (outcome === 'GUARD_FAILED') throw new Error('Unexpected guard failure without a guarded write');
+  return outcome;
+}
+
+type TransactItem = NonNullable<TransactWriteCommandInput['TransactItems']>[number];
+
+/**
+ * The event, its counters, and (optionally) one guarded write, committed together or not at all:
+ *
+ *   1) Put the event IF its eventId is new        <- the idempotency record
+ *   2) ADD the increments to the site's summary   (atomic; creates the item and counters if missing)
+ *   3) ADD them to the site's bucket for the hour it happened, by the same rule as recent activity:
+ *      receipt time when the controller's clock is wrong, so a backlog lands in the hours it happened.
+ *   4) the guarded write, if any (a vehicle's history: see recordVehicleVisit)
+ *
+ * GUARD_FAILED: the guarded item changed since the caller read it; nothing was written.
+ */
+async function commitEvent(
+  item: EventItem,
+  increments: CounterIncrements,
+  now: Date,
+  guarded?: TransactItem,
+): Promise<'PROCESSED' | 'DUPLICATE' | 'GUARD_FAILED'> {
   const counterNames: Record<string, string> = {};
   const counterValues: Record<string, unknown> = {};
-  const addClauses = increments.map(([counter, amount], i) => {
+  const addClauses = Object.entries(increments).map(([counter, amount], i) => {
     counterNames[`#c${i}`] = counter;
     counterValues[`:c${i}`] = amount;
     return `#c${i} :c${i}`;
   });
+  const add = addClauses.length > 0 ? `ADD ${addClauses.join(', ')} ` : '';
 
-  // The hour the event happened, by the same rule as recent activity: receipt time when the
-  // controller's clock is wrong. A backlog sent after an outage lands in the hours it happened.
   const hour = hourOf(item.activityAt ?? item.receivedAt);
   const hourExpiresAt = Math.floor(Date.parse(hourStart(hour)) / 1000) + EVENT_TTL_DAYS * DAY_SECONDS;
 
-  // All three writes commit together or not at all. A fresh command per attempt keeps retries independent.
-  const transaction = () => new TransactWriteCommand({
-    TransactItems: [
-      {
-        // 1) Idempotency: fails if this eventId was already processed.
-        Put: {
-          TableName: eventsTable(),
-          Item: item,
-          ConditionExpression: 'attribute_not_exists(eventId)',
-        },
+  const items: TransactItem[] = [
+    { Put: { TableName: eventsTable(), Item: item, ConditionExpression: 'attribute_not_exists(eventId)' } },
+    {
+      Update: {
+        TableName: summaryTable(),
+        Key: { locationId: item.locationId },
+        UpdateExpression: `${add}SET #lastUpdated = :now`,
+        ExpressionAttributeNames: { ...counterNames, '#lastUpdated': 'lastUpdated' },
+        ExpressionAttributeValues: { ...counterValues, ':now': now.toISOString() },
       },
-      {
-        // 2) Side effect: ADD is atomic and creates the summary item/counters if missing.
-        Update: {
-          TableName: summaryTable(),
-          Key: { locationId: item.locationId },
-          UpdateExpression: `ADD ${addClauses.join(', ')} SET #lastUpdated = :now`,
-          ExpressionAttributeNames: { ...counterNames, '#lastUpdated': 'lastUpdated' },
-          ExpressionAttributeValues: { ...counterValues, ':now': now.toISOString() },
-        },
-      },
-      {
-        // 3) The same increments in the site's bucket for that hour, kept as long as events are.
-        Update: {
-          TableName: hourlyStatsTable(),
-          Key: { locationId: item.locationId, hour },
-          UpdateExpression: `ADD ${addClauses.join(', ')} SET expiresAt = :expiresAt`,
-          ExpressionAttributeNames: counterNames,
-          ExpressionAttributeValues: { ...counterValues, ':expiresAt': hourExpiresAt },
-        },
-      },
-    ],
-  });
+    },
+    // Only when something is counted: an hour bucket holding nothing would just be noise.
+    ...(addClauses.length > 0
+      ? [
+          {
+            Update: {
+              TableName: hourlyStatsTable(),
+              Key: { locationId: item.locationId, hour },
+              UpdateExpression: `${add}SET expiresAt = :expiresAt`,
+              ExpressionAttributeNames: counterNames,
+              ExpressionAttributeValues: { ...counterValues, ':expiresAt': hourExpiresAt },
+            },
+          },
+        ]
+      : []),
+    ...(guarded ? [guarded] : []),
+  ];
+  const guardIndex = guarded ? items.length - 1 : -1;
 
   for (let attempt = 1; ; attempt++) {
     try {
-      await getDynamoClient().send(transaction());
+      // A fresh command per attempt keeps retries independent.
+      await getDynamoClient().send(new TransactWriteCommand({ TransactItems: items }));
       return 'PROCESSED';
     } catch (error) {
       const codes = cancellationCodes(error);
       // CancellationReasons is ordered like TransactItems; index 0 is the idempotency Put.
       if (codes[0] === 'ConditionalCheckFailed') return 'DUPLICATE';
+      if (guardIndex >= 0 && codes[guardIndex] === 'ConditionalCheckFailed') return 'GUARD_FAILED';
       if (codes.includes('TransactionConflict') && attempt < MAX_TRANSACTION_ATTEMPTS) {
         await new Promise((resolve) => setTimeout(resolve, conflictBackoffMs(attempt)));
         continue;
@@ -196,6 +219,64 @@ export async function recordEvent(envelope: QueueEnvelope, now = new Date()): Pr
       throw error; // throttling, service errors, persistent conflicts -> message is retried by SQS
     }
   }
+}
+
+const MAX_VEHICLE_ATTEMPTS = 3;
+
+interface VehicleItem extends VehicleHistory {
+  vehicleId: string;
+  firstSeenAt: string;
+  plateMasked: string;
+  expiresAt: number;
+}
+
+/**
+ * A readable plate: classified against the vehicle's history from every site (new vehicle,
+ * returning, or another read of the same visit) and committed together with the event. The history
+ * update is guarded by what was read, so two reads of one vehicle processed at once can't both count
+ * as its first visit; the one that loses reads the history again and is classified again.
+ */
+async function recordVehicleVisit(
+  item: EventItem,
+  event: Extract<WashEvent, { eventType: 'VEHICLE_DETECTED' }>,
+  vehicleId: string,
+  now: Date,
+): Promise<RecordOutcome> {
+  const seenAt = item.activityAt ?? item.receivedAt;
+
+  for (let attempt = 1; attempt <= MAX_VEHICLE_ATTEMPTS; attempt++) {
+    const { Item } = await getDynamoClient().send(
+      new GetCommand({ TableName: vehiclesTable(), Key: { vehicleId }, ConsistentRead: true }),
+    );
+    const history = Item as VehicleItem | undefined;
+    const visit = classifyVisit(history, item.locationId, seenAt);
+    const isLatest = !history || seenAt > history.lastSeenAt; // reads can arrive out of order
+    const lastSeenAt = isLatest ? seenAt : history.lastSeenAt;
+
+    const outcome = await commitEvent({ ...item, visit }, counterIncrementsFor(event, visit), now, {
+      Update: {
+        TableName: vehiclesTable(),
+        Key: { vehicleId },
+        UpdateExpression:
+          'SET visits = :visits, lastSeenAt = :lastSeenAt, lastLocationId = :lastLocationId, ' +
+          'plateMasked = :plateMasked, firstSeenAt = if_not_exists(firstSeenAt, :seenAt), expiresAt = :expiresAt',
+        ConditionExpression: history
+          ? 'visits = :previousVisits AND lastSeenAt = :previousLastSeenAt'
+          : 'attribute_not_exists(vehicleId)',
+        ExpressionAttributeValues: {
+          ':visits': (history?.visits ?? 0) + (visit === 'SAME_VISIT' ? 0 : 1),
+          ':lastSeenAt': lastSeenAt,
+          ':lastLocationId': isLatest ? item.locationId : history.lastLocationId,
+          ':plateMasked': event.data.plateMasked,
+          ':seenAt': seenAt,
+          ':expiresAt': Math.floor(Date.parse(lastSeenAt) / 1000) + VEHICLE_RETENTION_DAYS * DAY_SECONDS,
+          ...(history ? { ':previousVisits': history.visits, ':previousLastSeenAt': history.lastSeenAt } : {}),
+        },
+      },
+    });
+    if (outcome !== 'GUARD_FAILED') return outcome;
+  }
+  throw new Error('The vehicle history kept changing during processing; the message will be retried');
 }
 
 /**

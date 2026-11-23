@@ -20,6 +20,8 @@ export default defineConfig({
       EVENTS_TABLE: 'test-events',
       SUMMARY_TABLE: 'test-location-summary',
       HOURLY_STATS_TABLE: 'test-hourly-stats',
+      VEHICLES_TABLE: 'test-vehicles',
+      PLATE_HASH_KEY_SECRET: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:test-plate-key',
       SITE_ALERTS_TOPIC_ARN: 'arn:aws:sns:us-east-1:123456789012:test-site-alerts',
       OFFLINE_AFTER_MINUTES: '10',
       EVENT_BUS_NAME: 'test-event-bus',

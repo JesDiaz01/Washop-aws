@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { describeSkew, isClockSuspect } from '../src/domain/clock';
 import { connectivityChangeFor, reportedConnectivity } from '../src/domain/connectivity';
-import { toValidationIssues, washEventSchema } from '../src/domain/events';
+import { apiEventSchema, toValidationIssues, washEventSchema } from '../src/domain/events';
 import { firstHourOfWindow, hourOf, hourStart } from '../src/domain/hours';
+import { classifyVisit, maskPlate, normalizePlate, pseudonymizePlate, vehicleIdFor } from '../src/domain/plates';
 import { boundSites, canSendFor } from '../src/domain/siteAccess';
 import { counterIncrementsFor, toCents } from '../src/domain/summary';
-import { heartbeatPayload, washCompletedPayload } from './fixtures';
+import { heartbeatPayload, plateReadPayload, storedPlateReadPayload, washCompletedPayload } from './fixtures';
 
 describe('washEventSchema', () => {
   it('accepts a valid WASH_COMPLETED event', () => {
@@ -139,6 +140,66 @@ describe('reportedConnectivity', () => {
     ],
   ] as const)('%s', (_label, site, expected) => {
     expect(reportedConnectivity(site)).toBe(expected);
+  });
+});
+
+describe('license plate reads (ALPR)', () => {
+  const key = 'test-key';
+
+  it('normalizes and masks plates, so formatting never makes two vehicles of one', () => {
+    expect(normalizePlate(' abc-1234 ')).toBe('ABC1234');
+    expect(maskPlate('ABC1234')).toBe('****234');
+    expect(maskPlate('AB1')).toBe('**1'); // short plates show less
+  });
+
+  it('gives a plate a stable keyed ID that depends on the key and the issuing region', () => {
+    const id = vehicleIdFor(key, 'ABC1234', 'FL');
+
+    expect(id).toMatch(/^veh_[A-Za-z0-9_-]{22}$/);
+    expect(vehicleIdFor(key, 'ABC1234', 'FL')).toBe(id);
+    expect(vehicleIdFor('another-key', 'ABC1234', 'FL')).not.toBe(id); // can't be computed without the key
+    expect(vehicleIdFor(key, 'ABC1234', 'GA')).not.toBe(id);
+  });
+
+  it.each([
+    ['a confident read', { plate: 'abc 1234', region: 'FL', confidence: 0.97 }, true],
+    ['an uncertain read', { plate: 'ABC1234', region: 'FL', confidence: 0.62 }, false],
+    ['a read with no usable characters', { plate: '--', confidence: 0.99 }, false],
+  ])('links %s to a vehicle only when it can be trusted', (_label, read, linked) => {
+    const result = pseudonymizePlate(read, key);
+
+    expect(result.vehicleId !== undefined).toBe(linked);
+    expect(JSON.stringify(result)).not.toContain('ABC1');
+  });
+
+  it.each([
+    ['first time seen', undefined, 'miami-01', 'NEW_VEHICLE'],
+    ['seen at this site 5 minutes ago (a second camera)', { at: '2026-09-14T18:25:00Z', site: 'miami-01' }, 'miami-01', 'SAME_VISIT'],
+    ['a read that arrived late, 5 minutes before the last one', { at: '2026-09-14T18:35:00Z', site: 'miami-01' }, 'miami-01', 'SAME_VISIT'],
+    ['seen at this site 2 days ago', { at: '2026-09-12T18:30:00Z', site: 'miami-01' }, 'miami-01', 'RETURNING'],
+    ['seen at another site 5 minutes ago', { at: '2026-09-14T18:25:00Z', site: 'tampa-02' }, 'miami-01', 'RETURNING'],
+  ] as const)('classifies a vehicle %s', (_label, previous, site, expected) => {
+    const history = previous && { visits: 2, lastSeenAt: previous.at, lastLocationId: previous.site };
+
+    expect(classifyVisit(history, site, '2026-09-14T18:30:00Z')).toBe(expected);
+  });
+
+  it('counts visits, returning visits, and unreadable plates, never a repeat read', () => {
+    const read = (data: Record<string, unknown> = {}) => washEventSchema.parse(storedPlateReadPayload({}, data));
+
+    expect(counterIncrementsFor(read(), 'NEW_VEHICLE')).toEqual({ vehicleVisits: 1 });
+    expect(counterIncrementsFor(read(), 'RETURNING')).toEqual({ vehicleVisits: 1, returningVisits: 1 });
+    expect(counterIncrementsFor(read(), 'SAME_VISIT')).toEqual({});
+    expect(counterIncrementsFor(read({ vehicleId: undefined, confidence: 0.5 }))).toEqual({ unreadPlates: 1 });
+  });
+
+  it('accepts the plate only at the API, and never a vehicleId from a caller', () => {
+    expect(apiEventSchema.safeParse(plateReadPayload()).success).toBe(true);
+    expect(apiEventSchema.safeParse(plateReadPayload({ data: { cameraId: 'c', confidence: 0.9 } })).success).toBe(false);
+
+    const smuggled = apiEventSchema.parse(plateReadPayload({ data: { ...plateReadPayload().data, vehicleId: 'veh_forged' } }));
+    expect(smuggled.data).not.toHaveProperty('vehicleId'); // stripped: only ingest assigns vehicle IDs
+    expect(apiEventSchema.parse(plateReadPayload({ data: { ...plateReadPayload().data, region: 'fl' } })).data).toMatchObject({ region: 'FL' });
   });
 });
 

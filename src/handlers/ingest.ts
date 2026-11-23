@@ -3,8 +3,10 @@ import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyStructured
 import type { EventAcceptedResponse } from '../api/responses';
 import { archiveRawEvent } from '../aws/archive';
 import { enqueueEvent } from '../aws/queue';
+import { plateHashKey } from '../aws/secrets';
 import { clockSkewSeconds, describeSkew, isClockSuspect } from '../domain/clock';
-import { toValidationIssues, washEventSchema } from '../domain/events';
+import { type ApiEvent, apiEventSchema, toValidationIssues, type WashEvent } from '../domain/events';
+import { pseudonymizePlate } from '../domain/plates';
 import { canSendFor } from '../domain/siteAccess';
 import { BadRequestError, ForbiddenError, HttpError } from '../shared/errors';
 import { callerClientId, callerScopes, jsonResponse, parseJsonBody } from '../shared/http';
@@ -28,6 +30,22 @@ function resolveCorrelationId(headers: APIGatewayProxyEventV2WithJWTAuthorizer['
   return incoming && CORRELATION_ID_PATTERN.test(incoming) ? incoming : randomUUID();
 }
 
+/**
+ * The stored form of an accepted event. A plate read loses its plate here, before the archive, the
+ * queue, or a log line could see it: the archive keeps the body as sent except for that one field.
+ */
+async function toStoredEvent(apiEvent: ApiEvent, body: unknown): Promise<{ washEvent: WashEvent; archived: unknown }> {
+  if (apiEvent.eventType !== 'VEHICLE_DETECTED') return { washEvent: apiEvent, archived: body };
+
+  const { plate, ...data } = apiEvent.data;
+  const replacement = pseudonymizePlate({ plate, region: data.region, confidence: data.confidence }, await plateHashKey());
+  const { plate: _plate, ...bodyData } = (body as { data: Record<string, unknown> }).data;
+  return {
+    washEvent: { ...apiEvent, data: { ...data, ...replacement } },
+    archived: { ...(body as object), data: { ...bodyData, ...replacement } },
+  };
+}
+
 export const handler = async (
   event: APIGatewayProxyEventV2WithJWTAuthorizer,
   context: Context,
@@ -46,32 +64,34 @@ export const handler = async (
   try {
     const payload = parseJsonBody(event);
 
-    const parsed = washEventSchema.safeParse(payload);
+    const parsed = apiEventSchema.safeParse(payload);
     if (!parsed.success) {
       throw new BadRequestError('Event failed validation', toValidationIssues(parsed.error));
     }
-    const washEvent = parsed.data;
+    const apiEvent = parsed.data;
     const eventLog = log.child({
-      eventId: washEvent.eventId,
-      eventType: washEvent.eventType,
-      locationId: washEvent.locationId,
+      eventId: apiEvent.eventId,
+      eventType: apiEvent.eventType,
+      locationId: apiEvent.locationId,
     });
     eventLog.info('Event received');
 
     // Checked before anything is stored: a mismatched event never reaches the archive or the queue.
-    if (!canSendFor(callerScopes(event), washEvent.locationId)) {
-      throw new ForbiddenError(`This credential may not send events for location ${washEvent.locationId}`);
+    if (!canSendFor(callerScopes(event), apiEvent.locationId)) {
+      throw new ForbiddenError(`This credential may not send events for location ${apiEvent.locationId}`);
     }
 
     const receivedAt = new Date().toISOString();
 
     // A wrong controller clock is flagged, not rejected: the wash still happened.
     const warnings: string[] = [];
-    if (isClockSuspect(washEvent, receivedAt)) {
-      const skew = clockSkewSeconds(washEvent.timestamp, receivedAt);
+    if (isClockSuspect(apiEvent, receivedAt)) {
+      const skew = clockSkewSeconds(apiEvent.timestamp, receivedAt);
       warnings.push(`timestamp is ${describeSkew(skew)} server time; check the controller's clock`);
       eventLog.warn('Controller clock looks wrong; event accepted and flagged', { clockSkewSeconds: skew });
     }
+
+    const { washEvent, archived } = await toStoredEvent(apiEvent, payload);
 
     // 1) Durable raw audit record first...
     const archiveKey = await archiveRawEvent({
@@ -83,7 +103,7 @@ export const handler = async (
       clientId,
       sourceIp: event.requestContext.http.sourceIp,
       userAgent: event.requestContext.http.userAgent,
-      payload,
+      payload: archived,
     });
 
     // 2) ...then hand off for asynchronous processing.

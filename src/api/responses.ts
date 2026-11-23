@@ -11,6 +11,13 @@ const timestamp = z.iso.datetime();
 const count = z.number().int().nonnegative();
 const dollars = z.number().meta({ description: 'Dollars, converted from the integer cents stored' });
 
+/** Plate-read (ALPR) counters, on summaries and hourly trends alike. */
+const vehicleCounters = {
+  vehicleVisits: count.meta({ description: 'Distinct vehicle visits by readable plates (repeat reads of a visit count once)' }),
+  returningVisits: count.meta({ description: 'Visits by vehicles seen before, at any site' }),
+  unreadPlates: count.meta({ description: 'Reads below the confidence threshold, not linked to any vehicle' }),
+};
+
 export const errorResponseSchema = z.strictObject({
   message: z.string(),
   correlationId: z.string().optional().meta({ description: 'POST /events only' }),
@@ -38,6 +45,7 @@ export const locationSummarySchema = z.strictObject({
   paymentsCompleted: count,
   paymentVolume: dollars,
   equipmentFaults: count,
+  ...vehicleCounters,
   lastHeartbeat: timestamp.nullable().meta({ description: 'Server receipt time of the latest heartbeat' }),
   controllerClockSkewSeconds: z
     .number()
@@ -67,6 +75,10 @@ export const processedEventSchema = z.strictObject({
     .number()
     .optional()
     .meta({ description: 'Present when the controller clock looked wrong: timestamp minus receivedAt' }),
+  visit: z
+    .enum(['NEW_VEHICLE', 'RETURNING', 'SAME_VISIT'])
+    .optional()
+    .meta({ description: 'Plate reads with a vehicleId: first visit, a vehicle seen before, or another read of the same visit' }),
 });
 
 export const recentEventsSchema = z.strictObject({
@@ -83,6 +95,7 @@ export const hourlyStatsSchema = z.strictObject({
   paymentsCompleted: count,
   paymentVolume: dollars,
   equipmentFaults: count,
+  ...vehicleCounters,
 });
 
 export const trendSchema = z.strictObject({

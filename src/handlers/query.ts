@@ -18,6 +18,7 @@ import {
 import { reportedConnectivity } from '../domain/connectivity';
 import { eventIdSchema, locationIdSchema } from '../domain/events';
 import { firstHourOfWindow, hourStart } from '../domain/hours';
+import type { CounterIncrements } from '../domain/summary';
 import { boundSites } from '../domain/siteAccess';
 import { requireEnv } from '../shared/config';
 import { BadRequestError, ForbiddenError, HttpError, NotFoundError } from '../shared/errors';
@@ -77,6 +78,12 @@ function requireReadable(sites: ReadableSites, locationId: string): void {
 
 const centsToDollars = (cents: number | undefined) => (cents ?? 0) / 100;
 
+const vehicleCounts = (item: CounterIncrements) => ({
+  vehicleVisits: item.vehicleVisits ?? 0,
+  returningVisits: item.returningVisits ?? 0,
+  unreadPlates: item.unreadPlates ?? 0,
+});
+
 export function toSummaryResponse(item: LocationSummaryItem): LocationSummaryResponse {
   return {
     locationId: item.locationId,
@@ -86,6 +93,7 @@ export function toSummaryResponse(item: LocationSummaryItem): LocationSummaryRes
     paymentsCompleted: item.paymentsCompleted ?? 0,
     paymentVolume: centsToDollars(item.paymentVolumeCents),
     equipmentFaults: item.equipmentFaults ?? 0,
+    ...vehicleCounts(item),
     lastHeartbeat: item.lastHeartbeat ?? null,
     // From the latest heartbeat: how far the controller's clock is off (positive = ahead).
     controllerClockSkewSeconds: item.controllerClockSkewSeconds ?? null,
@@ -105,6 +113,7 @@ const toHourlyResponse = (item: HourlyStatsItem): TrendResponse['hours'][number]
   paymentsCompleted: item.paymentsCompleted ?? 0,
   paymentVolume: centsToDollars(item.paymentVolumeCents),
   equipmentFaults: item.equipmentFaults ?? 0,
+  ...vehicleCounts(item),
 });
 
 async function route(event: APIGatewayProxyEventV2WithJWTAuthorizer): Promise<APIGatewayProxyStructuredResultV2> {

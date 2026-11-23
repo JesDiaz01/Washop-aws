@@ -1,14 +1,18 @@
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { mockClient } from 'aws-sdk-client-mock';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { errorResponseSchema, eventAcceptedSchema } from '../src/api/responses';
+import { resetPlateHashKey } from '../src/aws/secrets';
+import { vehicleIdFor } from '../src/domain/plates';
 import { handler } from '../src/handlers/ingest';
-import { washCompletedPayload } from './fixtures';
+import { plateReadPayload, washCompletedPayload } from './fixtures';
 import { httpEvent, lambdaContext, TEST_CLIENT_ID } from './helpers';
 
 const s3Mock = mockClient(S3Client);
 const sqsMock = mockClient(SQSClient);
+const secretsMock = mockClient(SecretsManagerClient);
 
 const post = (body: unknown, headers: Record<string, string> = {}) =>
   handler(
@@ -18,6 +22,59 @@ const post = (body: unknown, headers: Record<string, string> = {}) =>
     }),
     lambdaContext,
   );
+
+describe('ingest handler: license plate reads (ALPR)', () => {
+  const archivedBody = () => String(s3Mock.commandCalls(PutObjectCommand)[0]!.args[0].input.Body);
+  const queuedBody = () => sqsMock.commandCalls(SendMessageCommand)[0]!.args[0].input.MessageBody!;
+
+  beforeEach(() => {
+    s3Mock.reset();
+    sqsMock.reset();
+    secretsMock.reset();
+    resetPlateHashKey();
+    s3Mock.on(PutObjectCommand).resolves({});
+    sqsMock.on(SendMessageCommand).resolves({ MessageId: 'msg-1' });
+    secretsMock.on(GetSecretValueCommand).resolves({ SecretString: 'test-key' });
+  });
+
+  it('replaces the plate with its keyed hash and a masked form before anything is stored', async () => {
+    const response = await post(plateReadPayload());
+
+    expect(response.statusCode).toBe(202);
+    const expected = { plateMasked: '****234', vehicleId: vehicleIdFor('test-key', 'ABC1234', 'FL') };
+    expect(JSON.parse(archivedBody()).payload.data).toEqual({ cameraId: 'cam-entry', lane: 'lane-1', region: 'FL', confidence: 0.97, ...expected });
+    expect(JSON.parse(queuedBody()).event.data).toMatchObject(expected);
+    for (const stored of [archivedBody(), queuedBody()]) {
+      expect(stored).not.toMatch(/ABC ?1234/);
+    }
+  });
+
+  it('reads the key once per environment, and only for plate reads', async () => {
+    await post(washCompletedPayload());
+    expect(secretsMock.commandCalls(GetSecretValueCommand)).toHaveLength(0);
+
+    await post(plateReadPayload());
+    await post(plateReadPayload({ eventId: 'lpr-3002' }));
+    expect(secretsMock.commandCalls(GetSecretValueCommand)).toHaveLength(1);
+  });
+
+  it('stores nothing when the key is unavailable, and tries the key again on the next request', async () => {
+    secretsMock.on(GetSecretValueCommand).rejectsOnce(new Error('AccessDenied')).resolves({ SecretString: 'test-key' });
+
+    expect((await post(plateReadPayload())).statusCode).toBe(500);
+    expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(0);
+    expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(0);
+
+    expect((await post(plateReadPayload())).statusCode).toBe(202);
+  });
+
+  it("doesn't link an uncertain read to any vehicle", async () => {
+    await post(plateReadPayload({ data: { ...plateReadPayload().data, confidence: 0.55 } }));
+
+    expect(JSON.parse(queuedBody()).event.data).not.toHaveProperty('vehicleId');
+    expect(JSON.parse(queuedBody()).event.data.plateMasked).toBe('****234');
+  });
+});
 
 describe('ingest handler (POST /events)', () => {
   beforeEach(() => {

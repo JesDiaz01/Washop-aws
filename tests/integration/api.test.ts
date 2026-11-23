@@ -113,6 +113,27 @@ describe(`deployed API (${process.env.WASHOPS_STACK ?? 'washops-dev'})`, () => {
     expect(await washesInHour()).toBe(before + 1);
   });
 
+  it('links plate reads into visits without ever storing or returning the plate', async () => {
+    const plate = `IT${run}`.toUpperCase(); // unique per run, so the vehicle is new
+    const plateRead = (eventId: string, offsetMs: number) => ({
+      eventId,
+      locationId: site.locationId,
+      eventType: 'VEHICLE_DETECTED',
+      timestamp: iso(offsetMs),
+      data: { cameraId: 'it-camera', region: 'FL', plate, confidence: 0.95 },
+    });
+
+    // The first visit half an hour ago, then a second: two visits, not two reads of one.
+    expect((await post(plateRead(`it-${run}-lpr-1`, -30 * 60_000))).status).toBe(202);
+    const first = await processedEvent(`it-${run}-lpr-1`);
+    expect((await post(plateRead(`it-${run}-lpr-2`, -5_000))).status).toBe(202);
+    const second = await processedEvent(`it-${run}-lpr-2`);
+
+    expect(first).toMatchObject({ visit: 'NEW_VEHICLE', data: { plateMasked: `${'*'.repeat(plate.length - 3)}${plate.slice(-3)}` } });
+    expect(second).toMatchObject({ visit: 'RETURNING', data: { vehicleId: (first.data as { vehicleId: string }).vehicleId } });
+    expect(JSON.stringify([first, second])).not.toContain(plate);
+  });
+
   it('accepts an event from a wrong clock, warns, and flags it', async () => {
     const eventId = `it-${run}-future`;
 

@@ -1,6 +1,7 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { EventBridgeClient } from '@aws-sdk/client-eventbridge';
 import { S3Client } from '@aws-sdk/client-s3';
+import { SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { SNSClient } from '@aws-sdk/client-sns';
 import { SQSClient } from '@aws-sdk/client-sqs';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
@@ -21,8 +22,11 @@ let sqs: SQSClient | undefined;
 let sns: SNSClient | undefined;
 let eventBridge: EventBridgeClient | undefined;
 let dynamo: DynamoDBDocumentClient | undefined;
+let secrets: SecretsManagerClient | undefined;
 
 export const getS3Client = () => (s3 ??= new S3Client(sdkConfig));
+
+export const getSecretsClient = () => (secrets ??= new SecretsManagerClient(sdkConfig));
 
 export const getSqsClient = () => (sqs ??= new SQSClient(sdkConfig));
 

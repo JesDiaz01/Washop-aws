@@ -60,6 +60,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/ControllerHeartbeatEvent"
+                  },
+                  {
+                    "$ref": "#/components/schemas/VehicleDetectedEvent"
                   }
                 ],
                 "discriminator": {
@@ -883,6 +886,72 @@
           "data"
         ]
       },
+      "VehicleDetectedEvent": {
+        "type": "object",
+        "properties": {
+          "eventId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+          },
+          "locationId": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{2,64}$"
+          },
+          "timestamp": {
+            "description": "When it happened, by the controller clock: ISO-8601 with an offset, stored in UTC. A time far from server time is still accepted, with a warning.",
+            "type": "string",
+            "format": "date-time"
+          },
+          "eventType": {
+            "type": "string",
+            "const": "VEHICLE_DETECTED"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "cameraId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "lane": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "region": {
+                "description": "State or province that issued the plate",
+                "type": "string",
+                "pattern": "^[A-Z]{2}$"
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "The camera's confidence in the read, 0 to 1"
+              },
+              "plate": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 16,
+                "description": "The plate as read. Not stored: it is replaced by a keyed hash and a masked form"
+              }
+            },
+            "required": [
+              "cameraId",
+              "confidence",
+              "plate"
+            ]
+          }
+        },
+        "required": [
+          "eventId",
+          "locationId",
+          "timestamp",
+          "eventType",
+          "data"
+        ]
+      },
       "EventAccepted": {
         "type": "object",
         "properties": {
@@ -941,6 +1010,21 @@
           "equipmentFaults": {
             "type": "integer",
             "minimum": 0
+          },
+          "vehicleVisits": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Distinct vehicle visits by readable plates (repeat reads of a visit count once)"
+          },
+          "returningVisits": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Visits by vehicles seen before, at any site"
+          },
+          "unreadPlates": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Reads below the confidence threshold, not linked to any vehicle"
           },
           "lastHeartbeat": {
             "anyOf": [
@@ -1001,6 +1085,9 @@
           "paymentsCompleted",
           "paymentVolume",
           "equipmentFaults",
+          "vehicleVisits",
+          "returningVisits",
+          "unreadPlates",
           "lastHeartbeat",
           "controllerClockSkewSeconds",
           "connectivity",
@@ -1046,7 +1133,8 @@
               "WASH_COMPLETED",
               "PAYMENT_COMPLETED",
               "EQUIPMENT_FAULT",
-              "CONTROLLER_HEARTBEAT"
+              "CONTROLLER_HEARTBEAT",
+              "VEHICLE_DETECTED"
             ]
           },
           "occurredAt": {
@@ -1080,6 +1168,15 @@
           "clockSkewSeconds": {
             "description": "Present when the controller clock looked wrong: timestamp minus receivedAt",
             "type": "number"
+          },
+          "visit": {
+            "description": "Plate reads with a vehicleId: first visit, a vehicle seen before, or another read of the same visit",
+            "type": "string",
+            "enum": [
+              "NEW_VEHICLE",
+              "RETURNING",
+              "SAME_VISIT"
+            ]
           }
         },
         "required": [
@@ -1150,6 +1247,21 @@
           "equipmentFaults": {
             "type": "integer",
             "minimum": 0
+          },
+          "vehicleVisits": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Distinct vehicle visits by readable plates (repeat reads of a visit count once)"
+          },
+          "returningVisits": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Visits by vehicles seen before, at any site"
+          },
+          "unreadPlates": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Reads below the confidence threshold, not linked to any vehicle"
           }
         },
         "required": [
@@ -1159,7 +1271,10 @@
           "revenue",
           "paymentsCompleted",
           "paymentVolume",
-          "equipmentFaults"
+          "equipmentFaults",
+          "vehicleVisits",
+          "returningVisits",
+          "unreadPlates"
         ]
       },
       "Trend": {

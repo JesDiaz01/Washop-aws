@@ -1,0 +1,13 @@
+{
+  "eventId": "lpr-3001",
+  "locationId": "miami-01",
+  "eventType": "VEHICLE_DETECTED",
+  "timestamp": "2026-09-14T18:29:40Z",
+  "data": {
+    "cameraId": "cam-entry",
+    "lane": "lane-1",
+    "region": "FL",
+    "plate": "ABC 1234",
+    "confidence": 0.97
+  }
+}

@@ -5,6 +5,7 @@ import {
   eventIdSchema,
   locationIdSchema,
   paymentCompletedSchema,
+  vehicleDetectedInputSchema,
   washCompletedSchema,
   washStartedSchema,
 } from '../domain/events';
@@ -80,6 +81,7 @@ const events = {
   PaymentCompletedEvent: paymentCompletedSchema,
   EquipmentFaultEvent: equipmentFaultSchema,
   ControllerHeartbeatEvent: controllerHeartbeatSchema,
+  VehicleDetectedEvent: vehicleDetectedInputSchema, // as sent: the plate is replaced at ingest
 };
 
 const locationIdParam = {
