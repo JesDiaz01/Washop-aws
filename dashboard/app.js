@@ -141,6 +141,7 @@ async function api(path) {
 const count = new Intl.NumberFormat('en-US');
 const compactCount = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const percent = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 0 });
 const compactMoney = new Intl.NumberFormat('en-US', {
   style: 'currency',
   currency: 'USD',
@@ -250,7 +251,14 @@ function renderKpis(locations) {
     tile('Completed washes', compactCount.format(sum('completedWashes'))),
     tile('Wash revenue', compactMoney.format(sum('totalRevenue'))),
     tile('Equipment faults', compactCount.format(sum('equipmentFaults'))),
+    returningTile(sum('vehicleVisits'), sum('returningVisits')),
   );
+}
+
+/** Plate reads (ALPR): the share of vehicle visits by vehicles seen before, at any site. */
+function returningTile(visits, returning) {
+  if (visits === 0) return tile('Returning vehicles', '—', [el('span', { text: 'No plate reads yet' })]);
+  return tile('Returning vehicles', percent.format(returning / visits), [el('span', { text: `of ${count.format(visits)} vehicle visits` })]);
 }
 
 function renderSites(locations) {
@@ -268,6 +276,11 @@ function renderSites(locations) {
         el('td', { className: 'num', text: money.format(location.totalRevenue) }),
         el('td', { className: 'num', text: count.format(location.paymentsCompleted) }),
         el('td', { className: 'num', text: count.format(location.equipmentFaults) }),
+        el('td', {
+          className: 'num',
+          text: count.format(location.vehicleVisits),
+          title: `${count.format(location.returningVisits)} returning, ${count.format(location.unreadPlates)} unreadable plates`,
+        }),
         el('td', { className: 'nowrap' }, [
           el('span', {
             text: location.lastHeartbeat ? timeAgo(location.lastHeartbeat) : 'Never',
@@ -311,10 +324,24 @@ function describeEvent(event) {
           ...(data.message ? [el('span', { className: 'detail-note', text: data.message })] : []),
         ],
       };
+    case 'VEHICLE_DETECTED': {
+      // Only a masked plate ever reaches the browser; the plate itself is never stored.
+      const plate = `Plate ${data.plateMasked}${data.region ? ` (${data.region})` : ''}`;
+      const visit = data.vehicleId
+        ? (VISITS[event.visit] ?? 'linked to a vehicle')
+        : `unreadable (camera ${percent.format(data.confidence)} sure)`;
+      return { label: 'Vehicle', details: [`${plate}, ${visit}`] };
+    }
     default:
       return { label: event.eventType, details: [] };
   }
 }
+
+const VISITS = {
+  NEW_VEHICLE: 'first visit',
+  RETURNING: 'returning vehicle',
+  SAME_VISIT: 'another read of the same visit',
+};
 
 function renderActivity(locationId, events) {
   $('activity').hidden = false;

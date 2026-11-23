@@ -6,7 +6,7 @@ An event-driven integration layer on AWS that ingests operational events from ca
 
 Built with **TypeScript**, **AWS Lambda (Node.js 22)**, **API Gateway**, **Cognito**, **SQS + dead-letter queue**, **S3**, **DynamoDB (+ Streams)**, **EventBridge (bus, rules, Scheduler)**, **CloudWatch**, **X-Ray**, **CodeDeploy**, **Athena**, **CloudFront**, and **IAM**, defined entirely as infrastructure as code with **AWS SAM**.
 
-> **Status:** deployed to AWS (us-east-1) and verified end to end, with 9 integration tests passing against the live stack, 107 unit tests (97% line coverage) in CI, an [OpenAPI contract](docs/openapi.json) generated from the validation schemas, and a [load test](#load-test). [Deployment status](#deployment-status) lists the evidence for each feature; ideas not yet built are under [future improvements](#future-production-improvements).
+> **Status:** deployed to AWS (us-east-1) and verified end to end, with 9 integration tests passing against the live stack, 129 unit tests (97% line coverage) in CI, an [OpenAPI contract](docs/openapi.json) generated from the validation schemas, and a [load test](#load-test). [Deployment status](#deployment-status) lists the evidence for each feature; ideas not yet built are under [future improvements](#future-production-improvements).
 
 ![The WashOps operations dashboard: site KPIs, a site online, and recent activity including an equipment fault and an event flagged for a controller clock running 2 hours fast](docs/dashboard.png)
 
@@ -19,7 +19,7 @@ Built with **TypeScript**, **AWS Lambda (Node.js 22)**, **API Gateway**, **Cogni
 - **Each site can only touch its own data.** Cognito tokens are bound to one site for both sending and reading; people sign in to the dashboard with PKCE.
 - **It notices silence and bad clocks.** A scheduled monitor emails once when a site stops sending heartbeats and once when it's back; events from controllers with wrong clocks are accepted but flagged.
 - **Other systems can build on it.** Processed events fan out on an EventBridge bus, and Athena queries the raw archive in place.
-- **All infrastructure as code, verified in AWS.** One SAM template, dev and prod stacks, a least-privilege IAM role per function, 107 unit tests and 9 integration tests against the live stack.
+- **All infrastructure as code, verified in AWS.** One SAM template, dev and prod stacks, a least-privilege IAM role per function, 129 unit tests and 9 integration tests against the live stack.
 
 ---
 
@@ -34,6 +34,7 @@ Built with **TypeScript**, **AWS Lambda (Node.js 22)**, **API Gateway**, **Cogni
 - [Idempotency](#idempotency)
 - [Controller clocks](#controller-clocks)
 - [Offline site detection](#offline-site-detection)
+- [License plate recognition (ALPR)](#license-plate-recognition-alpr)
 - [Event fan-out with EventBridge](#event-fan-out-with-eventbridge)
 - [Security and IAM](#security-and-iam)
 - [Data model](#data-model)
@@ -79,7 +80,7 @@ flowchart LR
     ING -->|"SendMessage"| Q[["SQS<br/>events queue"]]
     Q -->|"batches of 10"| PROC["Lambda<br/>processor"]
     Q -.->|"after 5 failed receives"| DLQ[["SQS<br/>dead-letter queue"]]
-    PROC -->|"TransactWriteItems"| DDB[("DynamoDB<br/>EventsTable<br/>LocationSummaryTable<br/>HourlyStatsTable")]
+    PROC -->|"TransactWriteItems"| DDB[("DynamoDB<br/>EventsTable<br/>LocationSummaryTable<br/>HourlyStatsTable<br/>VehiclesTable")]
     DDB -->|"stream: new items"| PUB["Lambda<br/>event publisher"]
     PUB --> EB{{"EventBridge bus"}}
     EB -->|"HIGH/CRITICAL faults"| ALERTS["SNS<br/>site alerts"]
@@ -114,8 +115,9 @@ The write path (ingest) and the read path (query) are separate Lambdas with sepa
 | **Amazon Athena + Glue** | SQL over the raw S3 archive where it sits (nothing copied). | Downloading objects to answer "how many washes did miami-01 do last Tuesday?". |
 | **Amazon CloudFront** | Serves the dashboard over HTTPS from a private bucket, with security headers. | A public bucket, or a web server just for static files. |
 | **Amazon SNS** | Delivers alarm and site alert notifications by email. | Alarms change state in the console but nobody is told. |
+| **AWS Secrets Manager** | Generates and holds the per-stack key that turns license plates into vehicle IDs; only the ingest function can read it. | A key in code or config, where anyone with the repository could link vehicle IDs back to plates. |
 | **AWS IAM** | A dedicated execution role per function, scoped to exactly the resources it uses; an OIDC trust for GitHub Actions. | Shared or wildcard credentials: one bug or compromise could touch everything. |
-| **AWS SAM / CloudFormation** | The whole environment (89 resources after the SAM transform, 97 with canary deploys) defined in `template.yaml`: reviewable, repeatable, and removable with one command. | Hand-built console resources that drift and can't be reproduced or code-reviewed. |
+| **AWS SAM / CloudFormation** | The whole environment (93 resources after the SAM transform, 101 with canary deploys) defined in `template.yaml`: reviewable, repeatable, and removable with one command. | Hand-built console resources that drift and can't be reproduced or code-reviewed. |
 
 ## Request flow
 
@@ -206,7 +208,8 @@ WashOps makes processing safe to repeat:
 TransactWriteItems (all-or-nothing)
  ├─ Put    EventsTable[eventId]                 IF attribute_not_exists(eventId)   ← idempotency record
  ├─ Update LocationSummaryTable[location]       ADD completedWashes 1, washRevenueCents 2200
- └─ Update HourlyStatsTable[location, hour]     ADD completedWashes 1, washRevenueCents 2200   ← trends
+ ├─ Update HourlyStatsTable[location, hour]     ADD completedWashes 1, washRevenueCents 2200   ← trends
+ └─ Update VehiclesTable[vehicleId]             SET visits ... IF unchanged since read        ← plate reads only
 ```
 
 - The **event record and the counter increments commit atomically.** Writing them separately would open a window where a crash either loses the increment or double-counts on retry.
@@ -247,6 +250,26 @@ A site whose network drops sends nothing, so no error ever reaches the API. The 
 The API reports the result: `connectivity` (`ONLINE`, `OFFLINE`, or `UNKNOWN` if no heartbeat was ever received) and `connectivityChangedAt` on every location summary, as of the last check, with one exception: a heartbeat received after a site was marked `OFFLINE` shows it `ONLINE` straight away, since that heartbeat is proof. The monitor still records the change and sends the recovery email on its next run. It also emits an `OfflineSites` metric for the dashboard.
 
 > On the first run after deploying, any site whose last heartbeat is old (for example the demo `miami-01` from September) is reported offline immediately: one email per site.
+
+## License plate recognition (ALPR)
+
+A camera at the entrance reads each vehicle's plate and sends a `VEHICLE_DETECTED` event ([sample](events/vehicle-detected.json)). The camera does the recognition, as commercial car wash LPR cameras do: fast enough to open a gate, with no video leaving the site. WashOps links the reads into visits, so an operator can see how many vehicles come back.
+
+**The plate itself is never stored.** The ingest function, the only code that ever sees it, replaces it before the archive, the queue, or a log line could:
+
+| Field | What it is | Why |
+|---|---|---|
+| `vehicleId` | `veh_` + HMAC-SHA256(plate, region) under a per-stack key in Secrets Manager | The same plate always gets the same ID, so visits link up; without the key the ID can't be traced to a plate, nor tested against guessed plates |
+| `plateMasked` | the last 3 characters, e.g. `****234` | Enough for a person to tell vehicles apart, like the last digits of a card on a receipt |
+
+- **Uncertain reads aren't linked.** Below 80% camera confidence, a read gets no `vehicleId`: linking a misread would invent a vehicle or merge two. It is counted as an unreadable plate.
+- **Visits, not reads.** Each read is classified against the vehicle's history across every site: `NEW_VEHICLE`, `RETURNING` (seen before), or `SAME_VISIT` (read again at the same site within 15 minutes: a second camera or a slow lane). Summaries and hourly trends count `vehicleVisits`, `returningVisits`, and `unreadPlates`; repeat reads count nowhere.
+- **Concurrency.** The vehicle's history is updated in the same transaction as the event, guarded by the history the processor read. If two reads of one vehicle are processed at once, one guard fails and that read is classified again, so a vehicle can't get two "first visits". A redelivered read is still a duplicate.
+- **Retention.** A vehicle's history (`VehiclesTable`) expires a year after its last visit; plate-read events expire with other events after 90 days. Replacing the key starts every vehicle's history over, so prod keeps it if the stack is deleted.
+- **Callers can't forge identities.** The API accepts `plate` and strips any `vehicleId` a caller sends; only ingest assigns vehicle IDs.
+- **Isolation.** Only the ingest function can read the key, and only when a plate read arrives, so a Secrets Manager problem can't affect wash events.
+
+Before using plate data in production, check the privacy laws where the sites are; some US states restrict how long ALPR data may be kept and who it may be shared with. The design keeps the obvious levers in one place: the TTLs, the confidence threshold, and the key.
 
 ## Event fan-out with EventBridge
 
@@ -292,10 +315,12 @@ Roles are declared explicitly in `template.yaml` rather than using SAM's generat
 | `IngestFunctionRole` | `logs:CreateLogStream`, `logs:PutLogEvents` | its own log group |
 | | `s3:PutObject` | `raw-events-bucket/raw/*` only |
 | | `sqs:SendMessage` | the events queue |
+| | `secretsmanager:GetSecretValue` | the plate-hash key only |
 | `ProcessorFunctionRole` | `logs:CreateLogStream`, `logs:PutLogEvents` | its own log group |
 | | `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes` | the events queue (used by the event source mapping) |
 | | `dynamodb:PutItem`, `dynamodb:UpdateItem` | `EventsTable`, `LocationSummaryTable` (authorizes the transaction's operations) |
 | | `dynamodb:UpdateItem` | `HourlyStatsTable` |
+| | `dynamodb:GetItem`, `dynamodb:UpdateItem` | `VehiclesTable` |
 | `QueryFunctionRole` | `logs:CreateLogStream`, `logs:PutLogEvents` | its own log group |
 | | `dynamodb:GetItem` | `EventsTable`, `LocationSummaryTable` |
 | | `dynamodb:Query` | `EventsTable/index/LocationActivityIndex` and `HourlyStatsTable` only |
@@ -319,6 +344,7 @@ Other controls in place:
 - **Dashboard headers:** a strict Content Security Policy (scripts only from the site itself; network calls only to the API and Cognito), HSTS, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. The page writes API data with `textContent` only, never as HTML.
 - **SQS:** server-side encryption (SSE-SQS). **DynamoDB:** encrypted at rest by default.
 - **API throttling:** stage-level rate/burst limits (25 rps / 50 burst) cap abuse and cost.
+- **Personal data:** license plates are replaced at ingest by a keyed hash and a masked form; the plate is never stored, logged, or published (see [License plate recognition](#license-plate-recognition-alpr)).
 - **Input hardening:** a 64 KB body limit, strict ID formats (IDs become S3 keys and DynamoDB keys), and generic `500` bodies that never leak internal errors.
 - **Deploy pipeline:** GitHub Actions deploys with OIDC (no stored keys); see [CI/CD](#cicd) for how its permissions are fenced in.
 
@@ -334,6 +360,7 @@ DynamoDB tables are designed around access patterns, not normalization:
 | Latest activity for a location, newest first | `Query` GSI `LocationActivityIndex` (PK `locationId`, SK `activityAt`), `ScanIndexForward=false` |
 | All sites (dashboard, site monitor) | `Scan` on `LocationSummaryTable`: one small item per site, paginated |
 | A site's trend: counters per hour | `Query` on `HourlyStatsTable` (PK `locationId`, SK `hour`, e.g. `2026-11-20T14`) from the window's first hour |
+| A vehicle's visit history (ALPR) | `GetItem` + guarded update on `VehiclesTable` (PK `vehicleId`, the keyed plate hash); TTL a year after the last visit |
 | React to newly recorded events | `EventsTable` stream (`NEW_IMAGE`) |
 
 - **Sparse index:** heartbeat items omit `activityAt`, so they never enter the GSI. A controller pinging every minute doesn't bury real activity.
@@ -342,7 +369,7 @@ DynamoDB tables are designed around access patterns, not normalization:
 - **Trends:** each event's increments also go to its site's bucket for the **UTC hour** it happened (the hour it was received, if the controller's clock is wrong), in the same transaction, so trends and totals never disagree. Hours rather than days because a business day depends on the site's time zone: the dashboard adds hours up into days in the viewer's zone. Buckets expire after 90 days, like events. A backlog sent after an outage lands in the hours it happened.
 - **Connectivity:** the site monitor adds `connectivity` and `connectivityChangedAt` to summary items.
 - **Clocks:** `lastHeartbeat` is server receipt time; `controllerClockSkewSeconds` on the summary is the controller's clock error at that heartbeat. An event from a wrong clock gets `clockSkewSeconds`, and its `activityAt` (the index sort key) is `receivedAt` instead of the controller's timestamp.
-- **Protection:** all three tables have point-in-time recovery. In prod they have `DeletionPolicy: Retain`, so they survive a stack delete or an accidental replacement; dev deletes them (see [Environments](#environments)).
+- **Protection:** every table has point-in-time recovery. In prod they have `DeletionPolicy: Retain`, so they survive a stack delete or an accidental replacement; dev deletes them (see [Environments](#environments)).
 
 S3 keys use Hive-style partitions, which Athena reads directly:
 
@@ -545,15 +572,16 @@ Development here is unit-test-first against mocked SDK clients, followed by depl
 
 ### Unit tests
 
-Unit tests use Vitest and [`aws-sdk-client-mock`](https://github.com/m-radzikowski/aws-sdk-client-mock), which intercepts AWS SDK v3 `send()` calls. The real handler code runs, with no AWS access needed. 107 tests across 8 files.
+Unit tests use Vitest and [`aws-sdk-client-mock`](https://github.com/m-radzikowski/aws-sdk-client-mock), which intercepts AWS SDK v3 `send()` calls. The real handler code runs, with no AWS access needed. 129 tests across 8 files.
 
 `npm run test:coverage` reports coverage of `src/`: 97% of lines and 88% of branches. CI fails below 95% of lines, statements, and functions or 85% of branches, so new code arrives with its tests.
 
 | Area | What is tested |
 |---|---|
 | Validation | Valid events; missing/unsafe IDs; non-ISO timestamps; negative and sub-cent amounts; unsupported `eventType` message; UTC normalization; unknown fields stripped |
-| Ingestion | `202` with S3 key format and SQS envelope; correlation ID propagation; caller's client ID recorded in the archive; `403` and nothing stored for a credential bound to another site; wrong-clock warning (and none when the clock is fine); `400` touches no AWS resources; malformed JSON and empty body; `413` over 64 KB with nothing stored; site binding read from the raw `scope` claim when API Gateway passes no scope list; S3 failure returns `500` and does not enqueue |
-| Processing | `WASH_COMPLETED` → one transaction with conditional put and correct counter increments (cents), plus the same increments in the event's UTC hour bucket (a backlog in the hours it happened, a wrong clock's event in the hour received); duplicate delivery treated as success; a transaction conflict retried in process, and given back to SQS if it persists; DynamoDB throttling fails only that message; poison messages reported without blocking the batch; wrong-clock event flagged and sorted by receipt time; heartbeat liveness in server time with the clock error recorded; stale heartbeat ignored and heartbeats excluded from the GSI |
+| Ingestion | `202` with S3 key format and SQS envelope; correlation ID propagation; caller's client ID recorded in the archive; `403` and nothing stored for a credential bound to another site; wrong-clock warning (and none when the clock is fine); `400` touches no AWS resources; malformed JSON and empty body; `413` over 64 KB with nothing stored; site binding read from the raw `scope` claim when API Gateway passes no scope list; S3 failure returns `500` and does not enqueue; a plate read's plate replaced by its keyed hash and masked form before archive and queue (the plate appears in neither), the key read once and only for plate reads, nothing stored while the key is unavailable, an uncertain read left unlinked |
+| Processing | `WASH_COMPLETED` → one transaction with conditional put and correct counter increments (cents), plus the same increments in the event's UTC hour bucket (a backlog in the hours it happened, a wrong clock's event in the hour received); duplicate delivery treated as success; a transaction conflict retried in process, and given back to SQS if it persists; DynamoDB throttling fails only that message; poison messages reported without blocking the batch; wrong-clock event flagged and sorted by receipt time; heartbeat liveness in server time with the clock error recorded; stale heartbeat ignored and heartbeats excluded from the GSI; plate reads: a first visit creates the vehicle history in the same transaction, a returning visit is guarded by the history read, a second camera read counts nowhere, a lost race re-reads and re-classifies, a redelivered read stays a duplicate, an uncertain read counts as unreadable |
+| License plates | Normalizing and masking; keyed IDs that depend on the key and region; uncertain or empty reads unlinked; visit classification (new, returning, same visit, late-arriving read, another site); counters per visit; the plate accepted only at the API and a caller's `vehicleId` stripped |
 | Clocks and site access | UTC hour buckets and trend windows; backlog vs. future vs. 2019 timestamps; heartbeat tolerance both ways; skew wording; site scopes with no prefix tricks |
 | Query | Cents → dollars mapping; connectivity in summaries, `ONLINE` as soon as a heartbeat follows an `OFFLINE` mark; `GET /locations` sorted with connectivity; own event returned without storage fields; `404` for unprocessed events; `400`/`404` for a bad path value or unknown route without a DynamoDB read; generic `500` that doesn't leak the DynamoDB error; GSI query newest-first; `limit` validation; trend window ending with the current hour, in dollars, with `hours` validation; site credentials read only their own site (`403` without a DynamoDB read, `404` for another site's event, no access gained by dropping the site scope) |
 | Site monitor | Silent site → one offline alert with a race-safe condition; recovery alert; no alert for healthy, still-offline, or never-reporting sites; no alert when another run already recorded the change; failed alert reverts and fails the run; paginated scan; threshold edge cases |
@@ -574,6 +602,7 @@ Unit tests use Vitest and [`aws-sdk-client-mock`](https://github.com/m-radzikows
 | Valid event → `202`, then `GET /events/{id}` returns it with the archive key | The whole pipeline, end to end |
 | Same event twice → `completedWashes` goes up by exactly 1 | Idempotency in DynamoDB |
 | A wash → its hour's bucket in `GET /locations/{id}/trend` goes up by 1 | Hourly trends, written in the same transaction |
+| Two reads of a new plate, 30 minutes apart → `NEW_VEHICLE`, then `RETURNING` with the same `vehicleId`; the plate appears in neither | Plate pseudonymization and visit linking |
 | Timestamp 2 h ahead → `202` with a warning, stored with `clockSkewSeconds` | Clock flagging |
 | Heartbeat 1 h behind → site still alive, clock error recorded; then a correct heartbeat clears it | Liveness in server time |
 | `GET /locations` lists only the credential's own site | The read path, scoped to the site |
@@ -710,7 +739,7 @@ Both stacks run in one AWS account (us-east-1, on the AWS free plan). Everything
 >
 > **Reproducible builds:** SAM bundles each function in a randomly named temporary folder, and esbuild records source paths relative to it in the source maps, so identical code produced a different artifact every build and every deploy published a new version of all six functions. `npm run sam:build` therefore finishes with `scripts/normalize-sourcemaps.mjs`, which rewrites those paths relative to the project. Two consecutive builds are now byte-identical, so a deploy only updates the functions whose code changed.
 
-**Cost:** everything is pay-per-use with no idle compute; demo-scale usage of Lambda, API Gateway, SQS, DynamoDB, EventBridge, Scheduler, CloudFront, Athena, and X-Ray stays within free tiers or costs cents. The standing items are CloudWatch alarms (the two metric-math alarms count each of their six metrics), custom metrics (`OfflineSites` is emitted every 5 minutes), and point-in-time recovery storage: roughly a few dollars a month at most, partly covered by CloudWatch's free tier. Cognito bills machine-to-machine token requests with no free tier; one token per script run is a fraction of a cent. Check the AWS Pricing Calculator for your own numbers.
+**Cost:** everything is pay-per-use with no idle compute; demo-scale usage of Lambda, API Gateway, SQS, DynamoDB, EventBridge, Scheduler, CloudFront, Athena, and X-Ray stays within free tiers or costs cents. The standing items are CloudWatch alarms (the two metric-math alarms count each of their six metrics), custom metrics (`OfflineSites` is emitted every 5 minutes), and point-in-time recovery storage: roughly a few dollars a month at most, partly covered by CloudWatch's free tier. Cognito bills machine-to-machine token requests with no free tier; one token per script run is a fraction of a cent. The plate-hash key is the one fixed charge: Secrets Manager bills $0.40 per secret per month (free for the first 30 days). Check the AWS Pricing Calculator for your own numbers.
 
 Running both stacks roughly doubles the standing CloudWatch cost; delete dev when you're not using it.
 
@@ -809,6 +838,7 @@ Supported `eventType` values and their `data`:
 | `PAYMENT_COMPLETED` | `amount`, `paymentMethod` (`CARD`/`CASH`/`MOBILE`/`MEMBERSHIP`), `transactionId?` |
 | `EQUIPMENT_FAULT` | `equipmentId`, `faultCode`, `severity` (`LOW`/`MEDIUM`/`HIGH`/`CRITICAL`), `message?` |
 | `CONTROLLER_HEARTBEAT` | `controllerId`, `firmwareVersion?`, `uptimeSeconds?` |
+| `VEHICLE_DETECTED` | `cameraId`, `plate`, `confidence` (0–1), `region?` (2 letters, e.g. `FL`), `lane?`; see [License plate recognition](#license-plate-recognition-alpr) |
 
 **Validation failure** (`events/invalid-event.json`):
 
