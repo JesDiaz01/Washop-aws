@@ -775,6 +775,8 @@ The workflow's token is limited to `contents: read`; only the AWS jobs may reque
 
 No AWS access keys are stored in GitHub. On each run, GitHub issues a signed, short-lived token; AWS STS exchanges it for temporary credentials of a deploy role whose trust policy accepts exactly two identities from this repository: runs on `main` (deploy dev, run the tests), and the prod job, whose token names the `production` environment instead of the branch. That environment requires a reviewer's approval and accepts only `main`, so the approval gate is enforced by GitHub and the trust policy together.
 
+The trust policy matches the repository by its **immutable IDs**, which GitHub's token carries alongside the names (`repo:JesDiaz01@286743900/Washop-aws@1370678871:ref:refs/heads/main`). A repository or account deleted and re-created under the same name gets new IDs, so it can't deploy here. To use the setup stack for another repository, pass its IDs as `GitHubSubjectRepository` (from `https://api.github.com/repos/OWNER/NAME`: `owner.id` and `id`).
+
 The deploy role can do almost nothing by itself: upload artifacts to one bucket, run CloudFormation change sets on the `washops-dev` and `washops` stacks, and read the dev test credential for the integration tests. It hands CloudFormation a separate **execution role** that holds the permissions to create resources: all services except IAM via `PowerUserAccess`, plus IAM limited to roles named `washops-*`, with an explicit **Deny** on the setup stack's own roles so an app template can never widen its own deploy permissions.
 
 **One-time setup:**

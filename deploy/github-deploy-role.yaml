@@ -10,7 +10,15 @@ Parameters:
   GitHubRepository:
     Type: String
     Default: JesDiaz01/Washop-aws
-    Description: owner/name of the repository allowed to deploy
+    Description: owner/name of the repository allowed to deploy (used in descriptions)
+  GitHubSubjectRepository:
+    Type: String
+    Default: JesDiaz01@286743900/Washop-aws@1370678871
+    AllowedPattern: '[^/@:]+@[0-9]+/[^/@:]+@[0-9]+'
+    Description: >-
+      The repository as GitHub names it in OIDC subject claims: owner@ownerId/name@repoId. The numeric
+      IDs never change, so an account or repository re-created under the same name can't deploy. Look
+      them up at https://api.github.com/repos/OWNER/NAME (id and owner.id).
   AppStackName:
     Type: String
     Default: washops
@@ -150,9 +158,11 @@ Resources:
                 # Only this repository: runs on main (dev deploy and tests), and the prod job, whose token
                 # names its GitHub environment instead of the branch. That environment requires a
                 # reviewer's approval and only accepts main. Pull requests and forks get nothing.
+                # GitHub's subject names the owner and repository with their immutable IDs, e.g.
+                # repo:JesDiaz01@286743900/Washop-aws@1370678871:ref:refs/heads/main.
                 token.actions.githubusercontent.com:sub:
-                  - !Sub repo:${GitHubRepository}:ref:refs/heads/main
-                  - !Sub repo:${GitHubRepository}:environment:${ProductionEnvironment}
+                  - !Sub repo:${GitHubSubjectRepository}:ref:refs/heads/main
+                  - !Sub repo:${GitHubSubjectRepository}:environment:${ProductionEnvironment}
       Policies:
         - PolicyName: deploy-app-stack
           PolicyDocument:
